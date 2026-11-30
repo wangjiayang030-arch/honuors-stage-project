@@ -11,6 +11,24 @@ const sections = document.querySelectorAll(".section");
 const navLinks = document.querySelectorAll(".navbar a");
 let workoutChart = null;
 
+// ---------- Shared input validation ----------
+function validateWorkoutInput(exerciseName, sets, reps, weight) {
+    const s = Number(sets);
+    const r = Number(reps);
+    const w = Number(weight);
+
+    if (!exerciseName || exerciseName.trim() === "") {
+        return { ok: false, msg: "Please fill exercise name" };
+    }
+    if (s < 1 || r < 1) {
+        return { ok: false, msg: "Sets and reps must be at least 1." };
+    }
+    if (w < 0) {
+        return { ok: false, msg: "Weight cannot be negative." };
+    }
+    return { ok: true };
+}
+
 // ---------- Navigation section switch ----------
 function showSection(id) {
     sections.forEach(s => (s.style.display = "none"));
@@ -25,7 +43,7 @@ navLinks.forEach(link => {
     });
 });
 
-// ---------- Render workout cards ----------
+// ---------- Render workout cards (textContent to avoid XSS) ----------
 async function renderWorkouts() {
     await dbReadyPromise;
     const workouts = await getAllWorkouts();
@@ -39,13 +57,31 @@ async function renderWorkouts() {
     workouts.forEach(item => {
         const card = document.createElement("div");
         card.className = "workout-card";
-        card.innerHTML = `
-            <h3>${item.exerciseName}</h3>
-            <p>Sets: ${item.sets} | Reps: ${item.reps} | Weight: ${item.weight} kg</p>
-            <p>Date: ${item.date}</p>
-            <button class="edit-btn" data-id="${item.id}" style="margin-right:8px;">Edit</button>
-            <button class="delete-btn" data-id="${item.id}">Delete</button>
-        `;
+
+        const h3 = document.createElement("h3");
+        h3.textContent = item.exerciseName;
+
+        const p1 = document.createElement("p");
+        p1.textContent = `Sets: ${item.sets} | Reps: ${item.reps} | Weight: ${item.weight} kg`;
+
+        const p2 = document.createElement("p");
+        p2.textContent = `Date: ${item.date}`;
+
+        const btnEdit = document.createElement("button");
+        btnEdit.className = "edit-btn";
+        btnEdit.dataset.id = item.id;
+        btnEdit.textContent = "Edit";
+
+        const btnDel = document.createElement("button");
+        btnDel.className = "delete-btn";
+        btnDel.dataset.id = item.id;
+        btnDel.textContent = "Delete";
+
+        card.appendChild(h3);
+        card.appendChild(p1);
+        card.appendChild(p2);
+        card.appendChild(btnEdit);
+        card.appendChild(btnDel);
         workoutList.appendChild(card);
     });
 
@@ -59,7 +95,7 @@ async function renderWorkouts() {
     });
 }
 
-// ---------- Analytics: stats + line chart ----------
+// ---------- Analytics: stats + multi-line chart grouped by exercise ----------
 async function renderAnalytics() {
     await dbReadyPromise;
     const workouts = await getAllWorkouts();
@@ -85,27 +121,52 @@ async function renderAnalytics() {
         </div>
     `;
 
-    const sorted = [...workouts].sort((a, b) => new Date(a.date) - new Date(b.date));
-    const labels = sorted.map(i => i.date);
-    const weightData = sorted.map(i => Number(i.weight));
+    // Group records by exercise name
+    const groupMap = new Map();
+    workouts.forEach(w => {
+        const name = w.exerciseName.trim();
+        if (!groupMap.has(name)) groupMap.set(name, []);
+        groupMap.get(name).push(w);
+    });
+
+    const allDates = [...new Set(workouts.map(i => i.date))]
+        .sort((a, b) => new Date(a) - new Date(b));
+
+    const colorPalette = ["#27ae60", "#3498db", "#e74c3c", "#f39c12", "#9b59b6", "#1abc9c"];
+    const datasets = [];
+    let colorIdx = 0;
+
+    for (const [exName, records] of groupMap.entries()) {
+        const sorted = [...records].sort((a, b) => new Date(a.date) - new Date(b.date));
+        const dataPoints = allDates.map(d => {
+            const found = sorted.find(r => r.date === d);
+            return found ? Number(found.weight) : null;
+        });
+
+        datasets.push({
+            label: exName,
+            data: dataPoints,
+            borderColor: colorPalette[colorIdx % colorPalette.length],
+            backgroundColor: colorPalette[colorIdx % colorPalette.length] + "22",
+            fill: false,
+            tension: 0.2,
+            // Keep the line connected across missing dates instead of breaking
+            spanGaps: true
+        });
+        colorIdx++;
+    }
 
     if (workoutChart) workoutChart.destroy();
 
     workoutChart = new Chart(chartCanvas, {
         type: "line",
         data: {
-            labels: labels,
-            datasets: [{
-                label: "Weight (kg)",
-                data: weightData,
-                borderColor: "#27ae60",
-                backgroundColor: "rgba(39,174,96,0.1)",
-                fill: true,
-                tension: 0.2
-            }]
+            labels: allDates,
+            datasets: datasets
         },
         options: {
             responsive: true,
+            maintainAspectRatio: false,
             scales: {
                 y: { beginAtZero: true, title: { display: true, text: "Weight (kg)" } },
                 x: { title: { display: true, text: "Date" } }
@@ -143,16 +204,21 @@ async function importWorkoutBackup() {
                 return;
             }
             await dbReadyPromise;
+            let okCount = 0;
             for (const item of importedArray) {
+                const validate = validateWorkoutInput(item.exerciseName, item.sets, item.reps, item.weight);
+                if (!validate.ok) continue;
+                // Drop the original id so IndexedDB assigns a new auto-increment id
                 await saveWorkout({
-                    exerciseName: item.exerciseName,
+                    exerciseName: item.exerciseName.trim(),
                     sets: Number(item.sets),
                     reps: Number(item.reps),
                     weight: Number(item.weight),
                     date: item.date
                 });
+                okCount++;
             }
-            alert(`Successfully imported ${importedArray.length} workout records`);
+            alert(`Successfully imported ${okCount} workout records (skipped invalid entries)`);
             await renderWorkouts();
             await renderAnalytics();
         } catch (err) {
@@ -167,21 +233,23 @@ async function importWorkoutBackup() {
 form.addEventListener("submit", async (e) => {
     e.preventDefault();
 
-    const setsVal = Number(document.getElementById("sets").value);
-    const repsVal = Number(document.getElementById("reps").value);
-    const weightVal = Number(document.getElementById("weight").value);
+    const exName = document.getElementById("exercise-name").value.trim();
+    const setsVal = document.getElementById("sets").value;
+    const repsVal = document.getElementById("reps").value;
+    const weightVal = document.getElementById("weight").value;
 
-    if (setsVal < 1 || repsVal < 1 || weightVal < 0) {
-        alert("Sets and reps must be at least 1. Weight cannot be negative.");
+    const validate = validateWorkoutInput(exName, setsVal, repsVal, weightVal);
+    if (!validate.ok) {
+        alert(validate.msg);
         return;
     }
 
     await dbReadyPromise;
     const workoutEntry = {
-        exerciseName: document.getElementById("exercise-name").value.trim(),
-        sets: setsVal,
-        reps: repsVal,
-        weight: weightVal,
+        exerciseName: exName,
+        sets: Number(setsVal),
+        reps: Number(repsVal),
+        weight: Number(weightVal),
         date: document.getElementById("workout-date").value
     };
 
@@ -227,28 +295,25 @@ btnCancelEdit.addEventListener("click", () => {
 });
 
 btnSaveEdit.addEventListener("click", async () => {
-    const setsVal = Number(editSets.value);
-    const repsVal = Number(editReps.value);
-    const weightVal = Number(editWeight.value);
+    const exName = editExerciseName.value.trim();
+    const setsVal = editSets.value;
+    const repsVal = editReps.value;
+    const weightVal = editWeight.value;
 
-    if (setsVal < 1 || repsVal < 1 || weightVal < 0) {
-        alert("Sets and reps must be at least 1. Weight cannot be negative.");
+    const validate = validateWorkoutInput(exName, setsVal, repsVal, weightVal);
+    if (!validate.ok) {
+        alert(validate.msg);
         return;
     }
 
     const updated = {
         id: Number(editIdInput.value),
-        exerciseName: editExerciseName.value.trim(),
-        sets: setsVal,
-        reps: repsVal,
-        weight: weightVal,
+        exerciseName: exName,
+        sets: Number(setsVal),
+        reps: Number(repsVal),
+        weight: Number(weightVal),
         date: editDate.value
     };
-
-    if (!updated.exerciseName) {
-        alert("Please fill exercise name");
-        return;
-    }
 
     await updateWorkout(updated);
     editModal.style.display = "none";
